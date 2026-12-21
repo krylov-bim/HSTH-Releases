@@ -1,0 +1,90 @@
+# Публикует новый релиз плагина HSTH.
+#
+# Запуск — только вручную: вкладка Actions → «Опубликовать релиз» → Run workflow.
+# Архив и описание берутся из ветки upload, папка next:
+#   next/HSTH-Revit-X.Y.Z.zip   архив плагина (ровно один)
+#   next/notes.md               описание релиза
+#   next/sha256.txt             контрольная сумма архива
+# Номер версии берётся из имени архива: релиз получает тег vX.Y.Z и название «HSTH X.Y.Z».
+name: Опубликовать релиз
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Взять файлы из ветки upload
+        uses: actions/checkout@v4
+        with:
+          ref: upload
+
+      - name: Проверить архив и опубликовать релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          files=(next/HSTH-Revit-*.zip)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "::error::В папке next ветки upload должен лежать ровно один архив HSTH-Revit-X.Y.Z.zip, найдено: ${#files[@]}"
+            exit 1
+          fi
+
+          zip="${files[0]}"
+          name="$(basename "$zip")"
+          version="${name#HSTH-Revit-}"
+          version="${version%.zip}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::В имени архива $name нет номера версии вида 1.2.3"
+            exit 1
+          fi
+
+          tag="v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Релиз $tag уже опубликован. Чтобы выпустить новую версию, положите в ветку upload архив с новым номером."
+            exit 1
+          fi
+
+          if [ ! -s next/notes.md ]; then
+            echo "::error::Нет описания релиза: next/notes.md"
+            exit 1
+          fi
+
+          if [ ! -s next/sha256.txt ]; then
+            echo "::error::Нет контрольной суммы: next/sha256.txt"
+            exit 1
+          fi
+
+          expected="$(tr -d ' \r\n' < next/sha256.txt | tr 'A-F' 'a-f')"
+          actual="$(sha256sum "$zip" | cut -d' ' -f1)"
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::Контрольная сумма архива не совпала с next/sha256.txt"
+            exit 1
+          fi
+
+          listing="$(unzip -Z1 "$zip")"
+          for need in "HSTH/install.cmd" "HSTH/files/HSTH.addin" "HSTH/files/net8/HSTH.dll"; do
+            if ! grep -qxF "$need" <<< "$listing"; then
+              echo "::error::В архиве нет файла $need — это не пакет HSTH"
+              exit 1
+            fi
+          done
+
+          gh release create "$tag" "$zip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target main \
+            --title "HSTH $version" \
+            --notes-file next/notes.md \
+            --latest
+
+          echo "Опубликован релиз $tag: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
